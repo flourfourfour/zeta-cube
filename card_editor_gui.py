@@ -1,27 +1,52 @@
-import hashlib
+from __future__ import annotations
+
+import argparse
+import io
 import json
 import os
 import random
-import re
 import sys
-import numpy as np
+from urllib.parse import quote_plus
 import pandas as pd
-from PIL import Image, ImageDraw, ImageEnhance, ImageFilter, ImageFont, ImageOps
-from PyQt6.QtCore import QEvent, QPointF, QRectF, Qt, QTimer
-from PyQt6.QtGui import QColor, QFont, QImage, QPainter, QPen, QPixmap, QKeySequence, QShortcut
+import requests
+from PIL import Image, ImageDraw, ImageFont
+from PyQt6.QtCore import (
+    QBuffer,
+    QEvent,
+    QIODevice,
+    QObject,
+    QPointF,
+    QRectF,
+    QRunnable,
+    QSettings,
+    QSize,
+    QStringListModel,
+    Qt,
+    QThreadPool,
+    QTimer,
+    QUrl,
+    pyqtSignal,
+)
+from PyQt6.QtGui import QColor, QDesktopServices, QFont, QIcon, QImage, QPainter, QPen, QPixmap, QKeySequence, QShortcut
 from PyQt6.QtWidgets import (
     QApplication,
     QCheckBox,
+    QColorDialog,
     QComboBox,
     QCompleter,
+    QDialog,
+    QDialogButtonBox,
     QFileDialog,
     QFormLayout,
     QFrame,
     QHBoxLayout,
     QLabel,
     QLineEdit,
+    QListWidget,
+    QListWidgetItem,
     QMainWindow,
     QMessageBox,
+    QPlainTextEdit,
     QPushButton,
     QSlider,
     QSpinBox,
@@ -31,18 +56,30 @@ from PyQt6.QtWidgets import (
     QWidget,
 )
 
+import art_search
+from card_gen import load_style, render_full_card, save_style
+from sheet_gen import DEFAULT_LIST, available_lists, clean_list_name, import_list, list_paths
+
 # ================= Configuration =================
-INPUT_CSV = "modovintage_cube.csv"
-OUTPUT_CSV = "modovintage_cube_edited.csv"
 IMAGES_DIR = "./images"
 CROPPED_DIR = "./images_cropped"
 PLAYTEST_CARDS_DIR = "./playtest_cards"
+ART_SEARCH_URL = "https://pdimagearchive.org/search?q="
 
 CARD_WIDTH = 750
 CARD_HEIGHT = 1050
 
-CREAM_PAPER = (245, 241, 230)
-INK_BLACK = (18, 20, 24)
+# Swatches offered in the colour pickers
+STYLE_PRESETS = [
+    ("White", "#FFFFFF"),
+    ("Cream", "#F5F1E6"),
+    ("Ivory", "#F8F5EA"),
+    ("Newsprint", "#E9E4D4"),
+    ("Kraft", "#D8C6A5"),
+    ("Black", "#000000"),
+    ("Soft Black", "#121418"),
+    ("Navy Ink", "#0B1822"),
+]
 
 # Reusable dummy drawing context for fast text metrics
 DUMMY_IMG = Image.new("RGB", (1, 1))
@@ -145,111 +182,6 @@ def find_source_image(card_name: str) -> str | None:
         if os.path.isfile(direct):
             return direct
     return None
-
-
-def apply_photocopy(img: Image.Image, brightness: float = 1.0, contrast: float = 2.2, invert: bool = False) -> Image.Image:
-    if img.mode in ("RGBA", "LA") or (img.mode == "P" and "transparency" in img.info):
-        bg = Image.new("RGB", img.size, (255, 255, 255))
-        bg.paste(img, mask=img.split()[-1])
-        img = bg
-    else:
-        img = img.convert("RGB")
-
-    if brightness != 1.0:
-        img = ImageEnhance.Brightness(img).enhance(brightness)
-    if contrast != 1.0:
-        img = ImageEnhance.Contrast(img).enhance(contrast)
-
-    gray = img.convert("L")
-    if invert:
-        gray = ImageOps.invert(gray)
-
-    gray = ImageOps.autocontrast(gray, cutoff=2)
-    sharpened = gray.filter(ImageFilter.SHARPEN)
-
-    dithered = sharpened.convert("1", dither=Image.Dither.FLOYDSTEINBERG)
-    dithered_gray = dithered.convert("L")
-    return ImageOps.colorize(dithered_gray, black=INK_BLACK, white=CREAM_PAPER)
-
-
-GRAIN_SHAPES = {
-    1: [[(0, 0)]],
-    2: [
-        [(0, 0), (1, 0)],
-        [(0, 0), (0, 1)],
-        [(0, 0), (1, 1)],
-        [(0, 0), (-1, 1)],
-    ],
-    3: [
-        [(0, 0), (1, 0), (0, 1)],
-        [(0, 0), (-1, 0), (0, 1)],
-        [(0, 0), (1, 0), (0, -1)],
-        [(0, 0), (-1, 0), (0, -1)],
-        [(0, 0), (1, 0), (-1, 0)],
-        [(0, 0), (0, 1), (0, -1)],
-        [(0, 0), (1, 1), (-1, -1)],
-        [(0, 0), (-1, 1), (1, -1)],
-    ],
-    4: [
-        [(0, 0), (1, 0), (0, 1), (1, 1)],
-        [(0, 0), (-1, 0), (1, 0), (0, 1)],
-        [(0, 0), (-1, 0), (1, 0), (0, -1)],
-        [(0, 0), (0, -1), (0, 1), (1, 0)],
-        [(0, 0), (0, -1), (0, 1), (-1, 0)],
-        [(0, 0), (0, 1), (0, 2), (1, 0)],
-        [(0, 0), (0, 1), (0, 2), (-1, 0)],
-        [(0, 0), (1, 0), (2, 0), (0, 1)],
-        [(0, 0), (1, 0), (2, 0), (0, -1)],
-        [(0, 0), (1, 0), (1, 1), (2, 1)],
-        [(0, 0), (0, 1), (1, 1), (1, 2)],
-        [(0, 0), (-1, 0), (-1, 1), (-2, 1)],
-    ],
-}
-
-
-def add_photocopy_grain(card_img: Image.Image, seed_key: str = "card") -> Image.Image:
-    seed = int(hashlib.md5(seed_key.encode("utf-8")).hexdigest()[:8], 16)
-    rng = np.random.default_rng(seed)
-    w, h = card_img.size
-
-    arr = np.array(card_img, dtype=np.int16)
-    paper_noise = rng.normal(0, 1.4, (h, w, 1)).astype(np.int16)
-    arr = np.clip(arr + paper_noise, 0, 255)
-    result = Image.fromarray(arr.astype(np.uint8))
-    draw = ImageDraw.Draw(result)
-
-    sizes = [1, 2, 3, 4]
-    size_weights = [0.65, 0.22, 0.09, 0.04]
-
-    def stamp_grain(x: int, y: int, gray: int):
-        sz = rng.choice(sizes, p=size_weights)
-        pool = GRAIN_SHAPES[sz]
-        shape = pool[rng.integers(0, len(pool))]
-        for dx, dy in shape:
-            px, py = x + dx, y + dy
-            if 0 <= px < w and 0 <= py < h:
-                draw.point((px, py), fill=(gray, gray, gray))
-
-    num_allover = rng.integers(300, 450)
-    for _ in range(num_allover):
-        stamp_grain(rng.integers(10, w - 10), rng.integers(10, h - 10), int(rng.integers(30, 130)))
-
-    num_clusters = rng.integers(8, 13)
-    for _ in range(num_clusters):
-        cx, cy = rng.integers(30, w - 30), rng.integers(30, h - 30)
-        spread_x, spread_y = rng.uniform(35, 75), rng.uniform(35, 75)
-        for _ in range(rng.integers(30, 65)):
-            px = int(rng.normal(cx, spread_x))
-            py = int(rng.normal(cy, spread_y))
-            if 5 <= px < w - 5 and 5 <= py < h - 5:
-                stamp_grain(px, py, int(rng.integers(25, 115)))
-
-    num_fibers = rng.integers(2, 5)
-    for _ in range(num_fibers):
-        fx, fy = rng.integers(20, w - 20), rng.integers(20, h - 20)
-        draw.line([fx, fy, fx + int(rng.choice([-1, 0, 1])), fy + rng.integers(5, 12)], fill=int(rng.integers(45, 110)), width=1)
-
-    return result
 
 
 def wrap_text(text: str, font: ImageFont.ImageFont, max_width: int, draw: ImageDraw.ImageDraw) -> list[str]:
@@ -386,133 +318,6 @@ def compute_smart_card_layout(row: dict) -> dict:
 
 
 # ================= Central Card Rendering =================
-def render_full_card(
-    row: dict,
-    art_image: Image.Image | None,
-    cfg_name: dict,
-    cfg_cost: dict,
-    cfg_type: dict,
-    cfg_rules: dict,
-    cfg_pt: dict,
-    brightness: float = 1.0,
-    contrast: float = 2.2,
-    rotation: float = 0.0,
-    scale: float = 1.25,
-    x_offset: int = 0,
-    y_offset: int = -60,
-    invert_art: bool = False,
-) -> Image.Image:
-    card = Image.new("RGB", (CARD_WIDTH, CARD_HEIGHT), CREAM_PAPER)
-    name = str(row.get("Name of the card", "")).strip()
-    cost = str(row.get("Mana Cost", "")).strip()
-    typeline = reorder_summon_typeline(str(row.get("Typeline", "")).strip())
-    oracle_text = str(row.get("Oracle Text", "")).strip()
-    pt = str(row.get("Power / Toughness", "")).strip()
-    has_pt = bool(pt)
-
-    # 1. Art Render
-    if art_image:
-        try:
-            art = art_image.copy()
-            art = apply_photocopy(art, brightness=brightness, contrast=contrast, invert=invert_art)
-
-            if rotation != 0:
-                art = art.rotate(
-                    -rotation,
-                    expand=True,
-                    fillcolor=CREAM_PAPER,
-                    resample=Image.Resampling.BICUBIC,
-                )
-
-            base_w = 640
-            base_h = 500
-            art.thumbnail((base_w, base_h), Image.Resampling.LANCZOS)
-
-            if scale != 1.0:
-                nw = max(10, int(art.width * scale))
-                nh = max(10, int(art.height * scale))
-                art = art.resize((nw, nh), Image.Resampling.LANCZOS)
-
-            center_x = (CARD_WIDTH - art.width) // 2
-            center_y = (CARD_HEIGHT - art.height) // 2
-            final_x = center_x + x_offset
-            final_y = center_y + y_offset
-
-            card.paste(art, (final_x, final_y))
-        except Exception as e:
-            print(f"Error rendering art: {e}")
-
-    # 2. Text Boxes
-    def render_photocopied_box(cfg: dict, text: str, box_key: str, align: str = "left", multiline: bool = False):
-        if not text:
-            return
-
-        b_left = min(cfg["left"], cfg["right"] - 10)
-        b_right = max(cfg["right"], cfg["left"] + 10)
-        b_top = min(cfg["top"], cfg["bottom"] - 10)
-        b_bottom = max(cfg["bottom"], cfg["top"] + 10)
-
-        box_w = b_right - b_left
-        box_h = b_bottom - b_top
-
-        tile = Image.new("L", (box_w, box_h), 255)
-        tile_draw = ImageDraw.Draw(tile)
-        font = get_font(cfg["font"], cfg["size"], bold=cfg["bold"])
-
-        if multiline:
-            usable_w = box_w - 20
-            lines = wrap_text(text, font, usable_w, tile_draw)
-            line_height = int(cfg["size"] * 1.35)
-            cur_y = 10
-            for line in lines:
-                if cur_y + line_height > box_h:
-                    break
-                tile_draw.text((10, cur_y), line, fill=0, font=font)
-                cur_y += line_height
-        else:
-            bbox = tile_draw.textbbox((0, 0), text, font=font)
-            text_w = bbox[2] - bbox[0]
-            text_h = bbox[3] - bbox[1]
-            pos_y = max(0, (box_h - text_h) // 2) - bbox[1]
-
-            if align == "right":
-                pos_x = (box_w - text_w - 8) - bbox[0]
-            elif align == "center":
-                pos_x = max(0, (box_w - text_w) // 2) - bbox[0]
-            else:
-                pos_x = 8 - bbox[0]
-
-            tile_draw.text((pos_x, pos_y), text, fill=0, font=font)
-
-        blurred = tile.filter(ImageFilter.GaussianBlur(radius=0.6))
-        seed = int(hashlib.md5(f"{name}_{box_key}".encode("utf-8")).hexdigest()[:8], 16)
-        rng = np.random.default_rng(seed)
-
-        arr = np.array(blurred, dtype=np.float32)
-        noise = rng.normal(0, 22.0, arr.shape)
-        arr_noisy = np.clip(arr + noise, 0, 255)
-
-        is_paper = arr_noisy >= 120
-        is_black = ~is_paper
-        pinholes = rng.random(arr.shape) < 0.007
-        is_paper[is_black & pinholes] = True
-
-        mono = (is_paper.astype(np.uint8)) * 255
-        tile_mono = Image.fromarray(mono, mode="L")
-        colored = ImageOps.colorize(tile_mono, black=INK_BLACK, white=CREAM_PAPER)
-        card.paste(colored, (b_left, b_top))
-
-    render_photocopied_box(cfg_name, name, "name", align="left")
-    render_photocopied_box(cfg_cost, cost, "cost", align="right")
-    render_photocopied_box(cfg_type, typeline, "type", align="left")
-    render_photocopied_box(cfg_rules, oracle_text, "rules", align="left", multiline=True)
-
-    if has_pt:
-        render_photocopied_box(cfg_pt, pt, "pt", align="center")
-
-    return add_photocopy_grain(card, seed_key=name)
-
-
 # ================= Reusable Text Box Control Widget =================
 class TextBoxSettingsWidget(QWidget):
     def __init__(self, def_size: int, def_l: int, def_t: int, def_r: int, def_b: int, change_cb, max_size: int = 180):
@@ -1014,11 +819,421 @@ class SearchLineEdit(QLineEdit):
 
 
 # ================= Main Studio Application =================
-class CardEditorApp(QMainWindow):
-    def __init__(self):
+def qimage_to_pil(qimg: QImage) -> Image.Image:
+    buf = QBuffer()
+    buf.open(QIODevice.OpenModeFlag.WriteOnly)
+    qimg.save(buf, "PNG")
+    return Image.open(io.BytesIO(bytes(buf.data())))
+
+
+def image_from_mime(mime) -> Image.Image | None:
+    """Reads an image from clipboard/drag data: image data, a local file, or an image URL."""
+    if mime.hasImage():
+        qimg = mime.imageData()
+        if isinstance(qimg, QImage) and not qimg.isNull():
+            return qimage_to_pil(qimg)
+    if mime.hasUrls():
+        for url in mime.urls():
+            try:
+                if url.isLocalFile():
+                    return Image.open(url.toLocalFile())
+                if url.scheme() in ("http", "https"):
+                    resp = requests.get(url.toString(), headers={"User-Agent": "CardStudio/1.0"}, timeout=30)
+                    resp.raise_for_status()
+                    return Image.open(io.BytesIO(resp.content))
+            except (OSError, requests.RequestException):
+                continue
+    return None
+
+
+class _JobSignals(QObject):
+    done = pyqtSignal(object, object)  # (result, error)
+
+
+class BackgroundJob(QRunnable):
+    """Runs fn(*args) on a worker thread and reports (result, error) back on the main thread.
+    Jobs whose skip_if() is true by the time they start finish at once without running."""
+
+    def __init__(self, fn, *args, skip_if=None):
         super().__init__()
-        self.setWindowTitle("MTG Playtest Card Studio")
+        self.setAutoDelete(False)  # kept alive by _running_jobs until its reply is delivered
+        self.fn = fn
+        self.args = args
+        self.skip_if = skip_if
+        self.signals = _JobSignals()
+
+    def run(self):
+        result, error = None, None
+        if not (self.skip_if and self.skip_if()):
+            try:
+                result = self.fn(*self.args)
+            except Exception as e:  # handed to the UI rather than lost on the worker thread
+                error = e
+        try:
+            self.signals.done.emit(result, error)
+        except RuntimeError:
+            pass  # the app is shutting down
+
+
+_art_pool = None
+_running_jobs = set()
+
+
+def art_pool() -> QThreadPool:
+    """Shared pool for search and download jobs; outlives any one dialog so closing never blocks."""
+    global _art_pool
+    if _art_pool is None:
+        _art_pool = QThreadPool()
+        _art_pool.setMaxThreadCount(6)
+    return _art_pool
+
+
+def start_job(callback, fn, *args, skip_if=None):
+    """Runs fn(*args) in the background, then callback(result, error) on the main thread."""
+    job = BackgroundJob(fn, *args, skip_if=skip_if)
+    _running_jobs.add(job)
+
+    def finished(result, error):
+        _running_jobs.discard(job)
+        callback(result, error)
+
+    job.signals.done.connect(finished)
+    art_pool().start(job)
+
+
+def wait_for_background_jobs():
+    if _art_pool is not None:
+        _art_pool.waitForDone(3000)
+
+
+class ArtSearchDialog(QDialog):
+    """Searches open-access public domain collections and returns the chosen image."""
+
+    THUMB = 180
+    SHORT_SOURCE = {
+        "Openverse": "Openverse",
+        "Cleveland Museum of Art": "Cleveland Museum",
+        "Art Institute of Chicago": "Art Inst. Chicago",
+    }
+
+    def __init__(self, query: str, parent=None):
+        super().__init__(parent)
+        self.setWindowTitle("Find Public Domain Art")
+        self.resize(1120, 780)
+        self.chosen_image = None
+        self.chosen_credit = ""
+        self.generation = 0  # bumped on every new search so late replies are dropped
+        self.page = 1
+        self.query = ""
+        self.active_sources = []
+        self.pending = 0
+        self.found_this_page = 0
+        self.errors = []
+        self.page_results = {}  # source -> results, held until every source has replied
+
+        placeholder = QPixmap(self.THUMB, self.THUMB)
+        placeholder.fill(QColor("#d8d8d8"))
+        self.placeholder_icon = QIcon(placeholder)
+
+        layout = QVBoxLayout(self)
+
+        search_row = QHBoxLayout()
+        self.query_input = QLineEdit(query)
+        self.query_input.setPlaceholderText(
+            "Search terms, e.g. dragon, knight, owl. Add 'engraving' or 'woodcut' for prints rather than photos"
+        )
+        self.query_input.returnPressed.connect(self.new_search)
+        search_row.addWidget(self.query_input, stretch=1)
+        btn_search = QPushButton("🔎 Search")
+        btn_search.setAutoDefault(False)
+        btn_search.clicked.connect(self.new_search)
+        search_row.addWidget(btn_search)
+        layout.addLayout(search_row)
+
+        source_row = QHBoxLayout()
+        source_row.addWidget(QLabel("Sources:"))
+        self.source_checks = {}
+        for name in art_search.SOURCES:
+            chk = QCheckBox(name)
+            chk.setChecked(True)
+            self.source_checks[name] = chk
+            source_row.addWidget(chk)
+        source_row.addStretch()
+        source_row.addWidget(QLabel("<i>All results are public domain or CC0.</i>"))
+        layout.addLayout(source_row)
+
+        self.results_list = QListWidget()
+        self.results_list.setViewMode(QListWidget.ViewMode.IconMode)
+        self.results_list.setIconSize(QSize(self.THUMB, self.THUMB))
+        self.results_list.setGridSize(QSize(self.THUMB + 28, self.THUMB + 64))
+        self.results_list.setResizeMode(QListWidget.ResizeMode.Adjust)
+        self.results_list.setMovement(QListWidget.Movement.Static)
+        self.results_list.setWordWrap(True)
+        self.results_list.setUniformItemSizes(True)
+        self.results_list.currentItemChanged.connect(self.on_selection_changed)
+        self.results_list.itemDoubleClicked.connect(lambda _item: self.use_selected())
+        layout.addWidget(self.results_list, stretch=1)
+
+        self.lbl_credit = QLabel("Double-click an image, or select it and press Use This Image.")
+        self.lbl_credit.setWordWrap(True)
+        self.lbl_credit.setStyleSheet("color: #888;")
+        self.lbl_credit.setTextInteractionFlags(Qt.TextInteractionFlag.TextSelectableByMouse)
+        layout.addWidget(self.lbl_credit)
+
+        bottom = QHBoxLayout()
+        self.lbl_status = QLabel("")
+        bottom.addWidget(self.lbl_status, stretch=1)
+        self.btn_more = QPushButton("More Results")
+        self.btn_more.clicked.connect(self.load_more)
+        self.btn_page = QPushButton("🌐 Open Source Page")
+        self.btn_page.clicked.connect(self.open_source_page)
+        self.btn_use = QPushButton("Use This Image")
+        self.btn_use.setStyleSheet("background: #0d6efd; color: white; font-weight: bold; padding: 6px 14px;")
+        self.btn_use.clicked.connect(self.use_selected)
+        btn_cancel = QPushButton("Cancel")
+        btn_cancel.clicked.connect(self.reject)
+        for btn in (self.btn_more, self.btn_page, self.btn_use, btn_cancel):
+            btn.setAutoDefault(False)  # Enter in the search box searches, it never picks an image
+            bottom.addWidget(btn)
+        for btn in (self.btn_more, self.btn_page, self.btn_use):
+            btn.setEnabled(False)
+        layout.addLayout(bottom)
+
+        if query.strip():
+            QTimer.singleShot(0, self.new_search)
+
+    # Background work
+    def run_job(self, callback, fn, *args):
+        """Starts a job tied to the current search: a new search or closing the dialog cancels it."""
+        generation = self.generation
+
+        def is_stale():
+            return generation != self.generation
+
+        def finished(result, error):
+            if not is_stale():
+                callback(result, error)
+
+        start_job(finished, fn, *args, skip_if=is_stale)
+
+    def done(self, result):
+        self.generation += 1  # cancel anything still queued or downloading
+        super().done(result)
+
+    # Searching
+    def new_search(self):
+        query = self.query_input.text().strip()
+        sources = [name for name, chk in self.source_checks.items() if chk.isChecked()]
+        if not query:
+            self.lbl_status.setText("Type something to search for.")
+            return
+        if not sources:
+            self.lbl_status.setText("Tick at least one source.")
+            return
+        self.generation += 1
+        self.results_list.clear()
+        self.query = query
+        self.active_sources = sources
+        self.page = 1
+        self.fetch_page()
+
+    def load_more(self):
+        self.page += 1
+        self.fetch_page()
+
+    def fetch_page(self):
+        self.pending = len(self.active_sources)
+        self.found_this_page = 0
+        self.errors = []
+        self.page_results = {}
+        self.btn_more.setEnabled(False)
+        self.lbl_status.setText(f"Searching for '{self.query}'…")
+        for source in self.active_sources:
+            self.run_job(
+                lambda results, error, source=source: self.on_results(source, results, error),
+                art_search.search, source, self.query, self.page,
+            )
+
+    def on_results(self, source, results, error):
+        self.pending -= 1
+        if error is not None:
+            self.errors.append(str(error))
+        self.page_results[source] = results or []
+        self.found_this_page += len(results or [])
+
+        if self.pending == 0:
+            # Interleave the sources so photos from one don't bury prints from another
+            queues = [self.page_results.get(src, []) for src in self.active_sources]
+            for i in range(max((len(q) for q in queues), default=0)):
+                for q in queues:
+                    if i < len(q):
+                        self.add_result(q[i])
+            total = self.results_list.count()
+            msg = f"{total} images found." if total else f"Nothing found for '{self.query}'. Try broader words."
+            if self.errors:
+                msg += "  ⚠ " + "  ".join(self.errors)
+            self.lbl_status.setText(msg)
+            self.btn_more.setEnabled(self.found_this_page > 0)
+
+    def add_result(self, result):
+        title = result.title or "Untitled"
+        if len(title) > 30:
+            title = title[:29].rstrip() + "…"
+        item = QListWidgetItem(self.placeholder_icon, f"{title}\n{self.SHORT_SOURCE.get(result.source, result.source)}")
+        item.setData(Qt.ItemDataRole.UserRole, result)
+        item.setToolTip(result.credit)
+        self.results_list.addItem(item)
+        self.run_job(lambda data, err: self.on_thumbnail(item, data, err), art_search.download, result.thumb_url)
+
+    def on_thumbnail(self, item: QListWidgetItem, data, error):
+        pix = QPixmap()
+        if error is not None or not data or not pix.loadFromData(data):
+            item.setText(item.text().split("\n")[0] + "\n(no preview)")
+            return
+        pix = pix.scaled(
+            self.THUMB, self.THUMB, Qt.AspectRatioMode.KeepAspectRatio, Qt.TransformationMode.SmoothTransformation
+        )
+        # Centre on a square canvas so every tile, and its caption, lines up
+        square = QPixmap(self.THUMB, self.THUMB)
+        square.fill(Qt.GlobalColor.transparent)
+        painter = QPainter(square)
+        painter.drawPixmap((self.THUMB - pix.width()) // 2, (self.THUMB - pix.height()) // 2, pix)
+        painter.end()
+        item.setIcon(QIcon(square))
+
+    # Choosing
+    def selected_result(self):
+        item = self.results_list.currentItem()
+        return item.data(Qt.ItemDataRole.UserRole) if item else None
+
+    def on_selection_changed(self, current, _previous):
+        result = current.data(Qt.ItemDataRole.UserRole) if current else None
+        self.btn_use.setEnabled(result is not None)
+        self.btn_page.setEnabled(bool(result and result.page_url))
+        if result:
+            self.lbl_credit.setText(result.credit)
+
+    def open_source_page(self):
+        result = self.selected_result()
+        if result and result.page_url:
+            QDesktopServices.openUrl(QUrl(result.page_url))
+
+    def use_selected(self):
+        result = self.selected_result()
+        if result is None:
+            return
+        self.btn_use.setEnabled(False)
+        self.results_list.setEnabled(False)
+        self.lbl_status.setText("Downloading the full-size image…")
+        self.run_job(lambda data, err: self.on_full_image(result, data, err), art_search.download, result.full_url)
+
+    def on_full_image(self, result, data, error):
+        image = None
+        if error is None:
+            try:
+                image = Image.open(io.BytesIO(data))
+                image.load()
+            except OSError as e:
+                error = e
+        if image is None:
+            self.lbl_status.setText(f"Couldn't download that image ({error}). Try another.")
+            self.results_list.setEnabled(True)
+            self.btn_use.setEnabled(True)
+            return
+        self.chosen_image = image
+        self.chosen_credit = result.credit
+        self.accept()
+
+
+class ImportListDialog(QDialog):
+    """Paste a decklist and/or CubeCobra links to create a new card list."""
+
+    def __init__(self, parent=None):
+        super().__init__(parent)
+        self.setWindowTitle("Import Card List")
+        self.resize(560, 620)
+        self.result_info = None
+
+        layout = QVBoxLayout(self)
+        form = QFormLayout()
+        self.name_input = QLineEdit()
+        self.name_input.setPlaceholderText("e.g. mono_red")
+        form.addRow("List name:", self.name_input)
+        layout.addLayout(form)
+
+        intro = QLabel(
+            "Paste a decklist (Arena, MTGO, Moxfield, or one card per line) and/or CubeCobra links.<br>"
+            "Cards you've already finished in another list keep their layout."
+        )
+        intro.setWordWrap(True)
+        layout.addWidget(intro)
+
+        self.text_input = QPlainTextEdit()
+        self.text_input.setPlaceholderText(
+            "4 Lightning Bolt\n4 Ragavan, Nimble Pilferer\n20 Mountain\n\nSideboard\n2 Pyroblast\n\n"
+            "https://cubecobra.com/cube/overview/..."
+        )
+        layout.addWidget(self.text_input, stretch=1)
+
+        self.log_label = QLabel("")
+        self.log_label.setWordWrap(True)
+        self.log_label.setStyleSheet("color: #888;")
+        layout.addWidget(self.log_label)
+
+        self.buttons = QDialogButtonBox(QDialogButtonBox.StandardButton.Ok | QDialogButtonBox.StandardButton.Cancel)
+        self.buttons.button(QDialogButtonBox.StandardButton.Ok).setText("Import")
+        self.buttons.accepted.connect(self.run_import)
+        self.buttons.rejected.connect(self.reject)
+        layout.addWidget(self.buttons)
+
+    def log(self, msg: str):
+        self.log_label.setText(msg)
+        QApplication.processEvents()
+
+    def run_import(self):
+        name = clean_list_name(self.name_input.text())
+        if not name:
+            QMessageBox.warning(self, "Import", "Give the list a name.")
+            return
+        if name in available_lists():
+            answer = QMessageBox.question(
+                self, "Replace list?",
+                f"A list named '{name}' already exists. Replace its cards with this list?\n"
+                "Cards you've already finished keep their layout.",
+            )
+            if answer != QMessageBox.StandardButton.Yes:
+                return
+
+        self.buttons.setEnabled(False)
+        QApplication.setOverrideCursor(Qt.CursorShape.WaitCursor)
+        try:
+            self.result_info = import_list(self.text_input.toPlainText(), name, log=self.log)
+        except (ValueError, requests.RequestException) as e:
+            QMessageBox.warning(self, "Import failed", str(e))
+            return
+        finally:
+            QApplication.restoreOverrideCursor()
+            self.buttons.setEnabled(True)
+
+        info = self.result_info
+        msg = f"Imported {info['rows']} cards into '{info['list_name']}' ({info['reused']} already laid out)."
+        if info["not_found"]:
+            msg += "\n\nNot found on Scryfall (check the spelling):\n" + "\n".join(info["not_found"])
+        QMessageBox.information(self, "Import complete", msg)
+        self.accept()
+
+
+class CardEditorApp(QMainWindow):
+    def __init__(self, list_name: str = DEFAULT_LIST):
+        super().__init__()
         self.resize(1420, 940)
+        self.setAcceptDrops(True)
+        self.settings = QSettings("zeta-cube", "card-studio")
+        self.style = load_style()
+        self.list_name = list_name
+        self.settings.setValue("last_list", list_name)
+        self.input_csv, self.output_csv = list_paths(list_name)
+        self.setWindowTitle(f"MTG Playtest Card Studio — {list_name}")
 
         os.makedirs(IMAGES_DIR, exist_ok=True)
         os.makedirs(CROPPED_DIR, exist_ok=True)
@@ -1047,9 +1262,9 @@ class CardEditorApp(QMainWindow):
         return 0
 
     def load_dataset(self) -> pd.DataFrame:
-        csv_file = OUTPUT_CSV if os.path.exists(OUTPUT_CSV) else INPUT_CSV
+        csv_file = self.output_csv if os.path.exists(self.output_csv) else self.input_csv
         if not os.path.exists(csv_file):
-            QMessageBox.critical(self, "Error", f"Could not find '{INPUT_CSV}'.")
+            QMessageBox.critical(self, "Error", f"Could not find '{self.input_csv}'.")
             sys.exit(1)
 
         df = pd.read_csv(csv_file, dtype=str).fillna("")
@@ -1102,10 +1317,14 @@ class CardEditorApp(QMainWindow):
             "invert_art": "False",
             "crop_data": "",
             "cropped_image_path": "",
+            "art_credit": "",
         }
         for col, val in meta_defaults.items():
             if col not in df.columns:
                 df[col] = val
+            elif val:
+                # Cards imported alongside finished ones have these columns, but blank
+                df.loc[df[col].str.strip() == "", col] = val
 
         return df
 
@@ -1113,6 +1332,48 @@ class CardEditorApp(QMainWindow):
         main_widget = QWidget()
         self.setCentralWidget(main_widget)
         root_layout = QVBoxLayout(main_widget)
+
+        list_bar = QHBoxLayout()
+        list_bar.addWidget(QLabel("<b>Card List:</b>"))
+        self.combo_list = QComboBox()
+        self.combo_list.setFocusPolicy(Qt.FocusPolicy.NoFocus)
+        self.combo_list.setMinimumWidth(220)
+        self.refresh_list_combo()
+        self.combo_list.currentTextChanged.connect(self.on_list_selected)
+        list_bar.addWidget(self.combo_list)
+        btn_import = QPushButton("📋 Import Decklist / CubeCobra…")
+        btn_import.setFocusPolicy(Qt.FocusPolicy.NoFocus)
+        btn_import.clicked.connect(self.open_import_dialog)
+        list_bar.addWidget(btn_import)
+        list_bar.addStretch()
+
+        list_bar.addWidget(QLabel("<b>Card Style:</b>"))
+        self.btn_paper = QPushButton("Paper")
+        self.btn_paper.setFocusPolicy(Qt.FocusPolicy.NoFocus)
+        self.btn_paper.setToolTip("Background colour of every card")
+        self.btn_paper.clicked.connect(lambda: self.pick_style_colour("paper"))
+        list_bar.addWidget(self.btn_paper)
+        self.btn_ink = QPushButton("Ink")
+        self.btn_ink.setFocusPolicy(Qt.FocusPolicy.NoFocus)
+        self.btn_ink.setToolTip("Colour of the text and art")
+        self.btn_ink.clicked.connect(lambda: self.pick_style_colour("ink"))
+        list_bar.addWidget(self.btn_ink)
+
+        self.chk_grain = QCheckBox("Grain")
+        self.chk_grain.setFocusPolicy(Qt.FocusPolicy.NoFocus)
+        self.chk_grain.setToolTip("Toner specks and scanner fibres scattered across the card")
+        self.chk_grain.setChecked(bool(self.style["grain"]))
+        self.chk_grain.toggled.connect(self.on_style_changed)
+        list_bar.addWidget(self.chk_grain)
+        self.chk_toner_noise = QCheckBox("Toner Noise")
+        self.chk_toner_noise.setFocusPolicy(Qt.FocusPolicy.NoFocus)
+        self.chk_toner_noise.setToolTip("Rough ink edges and white pinholes in the text and art")
+        self.chk_toner_noise.setChecked(bool(self.style["toner_noise"]))
+        self.chk_toner_noise.toggled.connect(self.on_style_changed)
+        list_bar.addWidget(self.chk_toner_noise)
+        self.update_style_swatches()
+
+        root_layout.addLayout(list_bar)
 
         top_bar = QHBoxLayout()
         self.lbl_status = QLabel("Card 1 / 1")
@@ -1173,6 +1434,9 @@ class CardEditorApp(QMainWindow):
         self.search_shortcut = QShortcut(QKeySequence("Ctrl+F"), self)
         self.search_shortcut.activated.connect(self.focus_search_input)
 
+        self.paste_shortcut = QShortcut(QKeySequence(QKeySequence.StandardKey.Paste), self)
+        self.paste_shortcut.activated.connect(self.paste_image)
+
         top_bar.addStretch()
         root_layout.addLayout(top_bar)
 
@@ -1188,9 +1452,37 @@ class CardEditorApp(QMainWindow):
         btn_browse = QPushButton("📁 Browse / Upload Image for this Card")
         btn_browse.setStyleSheet("font-size: 16px; padding: 12px;")
         btn_browse.clicked.connect(self.browse_image)
+
+        art_search_row = QHBoxLayout()
+        self.art_search_input = QLineEdit()
+        self.art_search_input.setPlaceholderText("Search terms, e.g. dragon, knight, owl")
+        self.art_search_input.setFixedWidth(320)
+        self.art_search_input.returnPressed.connect(self.find_art)
+        btn_find_art = QPushButton("🖼 Find Public Domain Art…")
+        btn_find_art.setStyleSheet("font-weight: bold;")
+        btn_find_art.clicked.connect(self.find_art)
+        btn_search_art = QPushButton("🌐 pdimagearchive.org")
+        btn_search_art.setToolTip("Search the Public Domain Image Archive in your browser")
+        btn_search_art.clicked.connect(self.search_art)
+        art_search_row.addStretch()
+        art_search_row.addWidget(self.art_search_input)
+        art_search_row.addWidget(btn_find_art)
+        art_search_row.addWidget(btn_search_art)
+        art_search_row.addStretch()
+
+        paste_hint = QLabel(
+            "Found one? Copy the image in your browser (right-click → Copy Image) and press ⌘V here,<br>"
+            "or drag an image or image file onto this window."
+        )
+        paste_hint.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        paste_hint.setStyleSheet("color: #888;")
+
         m_layout.addStretch()
         m_layout.addWidget(self.lbl_missing_title)
         m_layout.addWidget(btn_browse, alignment=Qt.AlignmentFlag.AlignCenter)
+        m_layout.addSpacing(20)
+        m_layout.addLayout(art_search_row)
+        m_layout.addWidget(paste_hint)
         m_layout.addStretch()
         self.stack.addWidget(self.page_missing)
 
@@ -1232,6 +1524,17 @@ class CardEditorApp(QMainWindow):
         btn_crop_done.setStyleSheet("background: #0d6efd; color: white; font-weight: bold; padding: 10px;")
         btn_crop_done.clicked.connect(self.finish_crop)
         c_p_layout.addWidget(btn_crop_done)
+
+        c_p_layout.addSpacing(20)
+        btn_other_art = QPushButton("🖼 Find Different Art…")
+        btn_other_art.clicked.connect(self.find_art)
+        c_p_layout.addWidget(btn_other_art)
+        btn_browse_other = QPushButton("📁 Browse for Image…")
+        btn_browse_other.clicked.connect(self.browse_image)
+        c_p_layout.addWidget(btn_browse_other)
+        swap_hint = QLabel("Or paste (⌘V) / drag in a new image.")
+        swap_hint.setStyleSheet("color: #888;")
+        c_p_layout.addWidget(swap_hint)
         c_p_layout.addStretch()
         crop_layout.addWidget(crop_panel, stretch=1)
         self.stack.addWidget(self.page_crop)
@@ -1401,6 +1704,8 @@ class CardEditorApp(QMainWindow):
         self.chk_invert.setChecked(str(row.get("invert_art", "False")).lower() == "true")
         self.chk_invert.blockSignals(False)
 
+        self.art_search_input.setText(name.split(" // ")[0])
+
         if hasattr(self, "search_card_input") and not self.search_card_input.hasFocus():
             self.search_card_input.blockSignals(True)
             self.search_card_input.setText(name)
@@ -1476,15 +1781,118 @@ class CardEditorApp(QMainWindow):
     def browse_image(self):
         path, _ = QFileDialog.getOpenFileName(self, "Select Image", IMAGES_DIR, "Images (*.png *.jpg *.jpeg *.webp)")
         if path:
-            name = self.df.iloc[self.current_idx].get("Name of the card", "")
-            safe = get_safe_filename(name)
-            ext = os.path.splitext(path)[1]
-            dest = os.path.join(IMAGES_DIR, f"{safe}{ext}")
-            raw = Image.open(path)
-            raw.save(dest)
-            self.raw_source_image = raw
-            self.crop_canvas.load_image(raw)
-            self.stack.setCurrentIndex(1)
+            self.set_source_image(Image.open(path))
+
+    def set_source_image(self, raw: Image.Image, credit: str = ""):
+        """Saves new source art for the current card as ./images/<name>.png and opens the cropper."""
+        name = self.df.iloc[self.current_idx].get("Name of the card", "")
+        self.df.at[self.current_idx, "art_credit"] = credit
+        if raw.mode not in ("RGB", "RGBA", "L", "LA", "P"):
+            raw = raw.convert("RGB")
+        # Always .png, which find_source_image checks first, so new art replaces any older file
+        dest = os.path.join(IMAGES_DIR, f"{get_safe_filename(name)}.png")
+        raw.save(dest, "PNG")
+        self.raw_source_image = raw
+        self.crop_canvas.load_image(raw)
+        self.stack.setCurrentIndex(1)
+
+    def paste_image(self):
+        img = image_from_mime(QApplication.clipboard().mimeData())
+        if img is None:
+            QMessageBox.information(
+                self, "Paste Image",
+                "There's no image on the clipboard. In your browser, right-click an image and choose 'Copy Image'.",
+            )
+            return
+        self.set_source_image(img)
+
+    def dragEnterEvent(self, event):
+        if event.mimeData().hasImage() or event.mimeData().hasUrls():
+            event.acceptProposedAction()
+
+    def dropEvent(self, event):
+        img = image_from_mime(event.mimeData())
+        if img is None:
+            QMessageBox.warning(self, "Drop Image", "Couldn't read an image from what was dropped.")
+            return
+        event.acceptProposedAction()
+        self.set_source_image(img)
+
+    def art_query(self) -> str:
+        query = self.art_search_input.text().strip()
+        return query or self.df.iloc[self.current_idx].get("Name of the card", "").split(" // ")[0]
+
+    def search_art(self):
+        QDesktopServices.openUrl(QUrl(ART_SEARCH_URL + quote_plus(self.art_query())))
+
+    def find_art(self):
+        dialog = ArtSearchDialog(self.art_query(), self)
+        if dialog.exec() and dialog.chosen_image is not None:
+            self.set_source_image(dialog.chosen_image, credit=dialog.chosen_credit)
+        dialog.deleteLater()
+
+    # Card style
+    def update_style_swatches(self):
+        for btn, key in ((self.btn_paper, "paper"), (self.btn_ink, "ink")):
+            colour = QColor(self.style[key])
+            text = "#000000" if colour.lightness() > 128 else "#FFFFFF"
+            btn.setStyleSheet(
+                f"background: {colour.name()}; color: {text}; border: 1px solid #888; padding: 4px 12px;"
+            )
+
+    def pick_style_colour(self, key: str):
+        for i, (_, hex_value) in enumerate(STYLE_PRESETS):
+            QColorDialog.setCustomColor(i, QColor(hex_value))
+        title = "Paper Colour" if key == "paper" else "Ink Colour"
+        colour = QColorDialog.getColor(QColor(self.style[key]), self, title)
+        if colour.isValid():
+            self.style[key] = colour.name().upper()
+            self.on_style_changed()
+
+    def on_style_changed(self):
+        self.style["grain"] = self.chk_grain.isChecked()
+        self.style["toner_noise"] = self.chk_toner_noise.isChecked()
+        save_style(self.style)
+        self.update_style_swatches()
+        self.render_timer.start()
+        self.statusBar().showMessage(
+            "Style saved for all cards. Cards you've already saved keep their old look until re-rendered: "
+            f"card_gen.py --list {self.list_name}",
+            10000,
+        )
+
+    # Card lists
+    def refresh_list_combo(self):
+        self.combo_list.blockSignals(True)
+        self.combo_list.clear()
+        self.combo_list.addItems(available_lists())
+        self.combo_list.setCurrentText(self.list_name)
+        self.combo_list.blockSignals(False)
+
+    def on_list_selected(self, list_name: str):
+        if list_name and list_name != self.list_name:
+            self.switch_list(list_name)
+
+    def switch_list(self, list_name: str):
+        self.list_name = list_name
+        self.input_csv, self.output_csv = list_paths(list_name)
+        self.df = self.load_dataset()
+        self.settings.setValue("last_list", list_name)
+        self.setWindowTitle(f"MTG Playtest Card Studio — {list_name}")
+
+        self.spin_jump.blockSignals(True)
+        self.spin_jump.setMaximum(max(1, len(self.df)))
+        self.spin_jump.blockSignals(False)
+        card_names = [str(n).strip() for n in self.df["Name of the card"] if str(n).strip()]
+        self.card_completer.setModel(QStringListModel(card_names, self.card_completer))
+
+        self.refresh_list_combo()
+        self.load_card(self.find_first_pending_idx())
+
+    def open_import_dialog(self):
+        dialog = ImportListDialog(self)
+        if dialog.exec() and dialog.result_info:
+            self.switch_list(dialog.result_info["list_name"])
 
     def accept_no_crop(self):
         if not self.raw_source_image:
@@ -1535,6 +1943,7 @@ class CardEditorApp(QMainWindow):
             x_offset=self.slider_x.value(),
             y_offset=self.slider_y.value(),
             invert_art=self.chk_invert.isChecked(),
+            style=self.style,
         )
 
         data = full_card.tobytes("raw", "RGB")
@@ -1568,6 +1977,7 @@ class CardEditorApp(QMainWindow):
             x_offset=self.slider_x.value(),
             y_offset=self.slider_y.value(),
             invert_art=self.chk_invert.isChecked(),
+            style=self.style,
         )
         out_png = os.path.join(PLAYTEST_CARDS_DIR, f"{safe}.png")
         final_card.save(out_png, "PNG")
@@ -1592,7 +2002,7 @@ class CardEditorApp(QMainWindow):
         self.df.at[self.current_idx, "invert_art"] = str(self.chk_invert.isChecked())
         self.df.at[self.current_idx, "processed_status"] = "Done"
 
-        self.df.to_csv(OUTPUT_CSV, index=False, encoding="utf-8-sig")
+        self.df.to_csv(self.output_csv, index=False, encoding="utf-8-sig")
         self.next_card()
 
     def next_card(self):
@@ -1700,7 +2110,7 @@ class CardEditorApp(QMainWindow):
     def eventFilter(self, source, event):
         if event.type() == QEvent.Type.KeyPress:
             # Let text input controls process typing, spaces, arrows, and shortcuts directly
-            if isinstance(source, QLineEdit):
+            if isinstance(source, (QLineEdit, QPlainTextEdit)) or QApplication.activeModalWidget() is not None:
                 return super().eventFilter(source, event)
 
             if self.stack.currentIndex() == 2:
@@ -1769,7 +2179,14 @@ class CardEditorApp(QMainWindow):
 
 
 if __name__ == "__main__":
-    app = QApplication(sys.argv)
-    window = CardEditorApp()
+    parser = argparse.ArgumentParser(description="MTG Playtest Card Studio")
+    parser.add_argument("--list", help="Card list to open (default: the last one you had open)")
+    args, qt_args = parser.parse_known_args()
+
+    app = QApplication(sys.argv[:1] + qt_args)
+    app.aboutToQuit.connect(wait_for_background_jobs)
+    last_list = QSettings("zeta-cube", "card-studio").value("last_list", DEFAULT_LIST)
+    list_name = args.list or (last_list if last_list in available_lists() else DEFAULT_LIST)
+    window = CardEditorApp(list_name)
     window.show()
     sys.exit(app.exec())

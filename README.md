@@ -71,6 +71,27 @@ pip install -r requirements.txt
 
 ---
 
+## Your Own Card Lists (decklists & CubeCobra)
+
+Each card list is a pair of CSVs: `<name>.csv` (card text from Scryfall) and `<name>_edited.csv` (your layouts). The original cube is the `modovintage_cube` list. Rendered cards and art are shared between lists, and any card already marked Done in one list is reused when you import another.
+
+**In the editor:** click **📋 Import Decklist / CubeCobra…**, name the list, and paste a decklist (Arena, MTGO, Moxfield, `4x Card`, or one name per line; sideboards are included, maybeboards skipped) and/or CubeCobra links. Switch between lists with the **Card List** dropdown. The editor reopens the last list you used.
+
+**From the terminal:**
+```bash
+.venv/bin/python sheet_gen.py mono_red                 # paste a list, then Ctrl-D
+.venv/bin/python sheet_gen.py mono_red deck.txt        # from a file
+.venv/bin/python sheet_gen.py my_cube https://cubecobra.com/cube/overview/<id>
+.venv/bin/python card_gen.py --list mono_red           # render finished cards
+.venv/bin/python build_pdf.py --list mono_red          # pdf/mono_red.pdf, each card x its quantity
+```
+
+**Card style:** the **Card Style** controls at the top right of the editor set the paper colour, the ink colour, **Grain** (specks and fibres across the card) and **Toner Noise** (rough ink edges and pinholes). They're saved to `style.json`, apply to every card, and are used by both the editor preview and `card_gen.py`. Re-run `card_gen.py --list <name>` afterwards to update cards you've already saved.
+
+**Finding art:** on a card with no image, type search terms and click **🖼 Find Public Domain Art…** (the crop screen has **🖼 Find Different Art…** too). This searches three open-access collections inside the editor: [Openverse](https://openverse.org) (public domain / CC0 images from Flickr Commons, NASA, libraries and museums), the [Cleveland Museum of Art](https://www.clevelandart.org/open-access) and the [Art Institute of Chicago](https://www.artic.edu/open-access). Double-click a result to load it into the cropper. Its title, creator, source and link are saved in the card's `art_credit` column. Add words like *engraving* or *woodcut* to get prints rather than photos. Openverse allows 20 anonymous searches a minute and 200 a day. **🌐 pdimagearchive.org** opens that site in your browser instead. From there, or anywhere else, right-click an image → *Copy Image* and press **⌘V** in the editor, or drag the image or a downloaded file onto the window.
+
+---
+
 ## Workflow & Usage
 
 ### 1. Ingest Cube Data (Optional)

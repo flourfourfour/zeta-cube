@@ -1,10 +1,16 @@
+import argparse
+import glob
+import os
 import re
+import sys
 import time
 import pandas as pd
 import requests
 
-CUBE_ID = "modovintage"
-CUBECOBRA_URL = f"https://cubecobra.com/cube/api/cubelist/{CUBE_ID}"
+DEFAULT_LIST = "modovintage_cube"
+CUBECOBRA_URL = "https://cubecobra.com/cube/api/cubelist/{}"
+# Matches cubecobra.com/cube/overview/<id>, /cube/list/<id>, /c/<id>, etc.
+CUBECOBRA_LINK = re.compile(r"cubecobra\.com/(?:cube/[a-z]+|c)/([^/?#\s]+)", re.IGNORECASE)
 SCRYFALL_COLLECTION_URL = "https://api.scryfall.com/cards/collection"
 HEADERS = {"User-Agent": "CubeExportScript/1.0", "Accept": "*/*"}
 
@@ -41,29 +47,83 @@ def format_typeline(typeline: str) -> str:
     return " // ".join(cleaned_faces)
 
 
-def fetch_cube_card_names(cube_id: str) -> list[str]:
-    """Fetches list of card names from CubeCobra."""
-    print(f"Fetching cube list for '{cube_id}' from CubeCobra...")
-    resp = requests.get(CUBECOBRA_URL, headers=HEADERS)
+def fetch_cube_card_names(cube_id: str, log=print) -> list[str]:
+    """Fetches list of card names from CubeCobra (one entry per copy in the cube)."""
+    log(f"Fetching cube list for '{cube_id}' from CubeCobra...")
+    resp = requests.get(CUBECOBRA_URL.format(cube_id), headers=HEADERS)
     resp.raise_for_status()
 
     card_names = [
         line.strip() for line in resp.text.splitlines() if line.strip()
     ]
-    seen = set()
-    unique_names = [x for x in card_names if not (x in seen or seen.add(x))]
-    print(f"Found {len(unique_names)} unique cards in the cube.")
-    return unique_names
+    log(f"Found {len(card_names)} cards in the cube.")
+    return card_names
 
 
-def fetch_scryfall_card_data(card_names: list[str]) -> list[dict]:
-    """Queries Scryfall's /cards/collection endpoint in batches of 75."""
+# Section headers used by Arena, MTGO, Moxfield, Archidekt etc. exports
+SECTION_HEADERS = {
+    "deck", "main", "maindeck", "main deck", "mainboard", "sideboard", "side",
+    "commander", "commanders", "companion", "maybeboard", "considering", "about", "tokens",
+}
+SKIPPED_SECTIONS = {"maybeboard", "considering", "about", "tokens"}
+
+# "4 Lightning Bolt", "4x Lightning Bolt", "SB: 2 Duress", "1 Sol Ring (CMM) 400 *F*", or a bare name
+DECK_LINE = re.compile(
+    r"^(?:SB:\s*)?(?:(\d+)\s*[xX]?\s+)?(.+?)"
+    r"(?:\s+\([A-Za-z0-9]{2,6}\)(?:\s+[^\s*]+)?)?(?:\s+\*[A-Za-z]+\*)*$"
+)
+
+
+def parse_card_list(text: str, log=print) -> dict[str, int]:
+    """Turns pasted decklists and/or CubeCobra links into {card name: quantity}."""
+    quantities: dict[str, int] = {}
+    display_names: dict[str, str] = {}
+    section = "deck"
+
+    def add(name: str, qty: int):
+        key = name.strip().lower()
+        if not key:
+            return
+        display_names.setdefault(key, name.strip())
+        quantities[key] = quantities.get(key, 0) + qty
+
+    for raw_line in text.splitlines():
+        line = raw_line.strip()
+        if not line:
+            continue
+
+        cube = CUBECOBRA_LINK.search(line)
+        if cube:
+            for name in fetch_cube_card_names(cube.group(1), log=log):
+                add(name, 1)
+            continue
+
+        header = re.sub(r"^(?://|#)\s*", "", line).rstrip(":").strip().lower()
+        header = re.sub(r"\s*\(\d+\)$", "", header)  # "Sideboard (15)"
+        if header in SECTION_HEADERS:
+            section = header
+            continue
+        if line.startswith(("//", "#")) or section in SKIPPED_SECTIONS:
+            continue
+
+        m = DECK_LINE.match(line)
+        if m:
+            add(m.group(2), int(m.group(1) or 1))
+
+    return {display_names[k]: q for k, q in quantities.items()}
+
+
+def fetch_scryfall_card_data(card_names: list[str], log=print) -> tuple[list[dict], list[str]]:
+    """Queries Scryfall's /cards/collection endpoint in batches of 75.
+    Returns (cards found, names not found)."""
     cards_data = []
+    not_found = []
     batch_size = 75
 
     for i in range(0, len(card_names), batch_size):
-        batch = [{"name": name} for name in card_names[i : i + batch_size]]
-        print(
+        # Scryfall won't match "Fire // Ice" by its full name, only by the front face
+        batch = [{"name": name.split(" // ")[0]} for name in card_names[i : i + batch_size]]
+        log(
             f"Querying Scryfall for cards {i+1} to {min(i + batch_size, len(card_names))}..."
         )
 
@@ -71,13 +131,16 @@ def fetch_scryfall_card_data(card_names: list[str]) -> list[dict]:
             SCRYFALL_COLLECTION_URL, json={"identifiers": batch}, headers=HEADERS
         )
         if response.status_code == 200:
-            cards_data.extend(response.json().get("data", []))
+            payload = response.json()
+            cards_data.extend(payload.get("data", []))
+            not_found.extend(x.get("name", "") for x in payload.get("not_found", []))
         else:
-            print(f"Failed batch: HTTP {response.status_code}")
+            log(f"Failed batch: HTTP {response.status_code}")
+            not_found.extend(b["name"] for b in batch)
 
         time.sleep(0.1)
 
-    return cards_data
+    return cards_data, not_found
 
 
 def process_cards(cards: list[dict]) -> pd.DataFrame:
@@ -177,14 +240,127 @@ def process_cards(cards: list[dict]) -> pd.DataFrame:
     return pd.DataFrame(rows)
 
 
-def main():
-    names = fetch_cube_card_names(CUBE_ID)
-    scryfall_cards = fetch_scryfall_card_data(names)
-    df = process_cards(scryfall_cards)
+def list_paths(list_name: str) -> tuple[str, str]:
+    """(raw Scryfall CSV, edited CSV with layouts) for a named card list."""
+    return f"{list_name}.csv", f"{list_name}_edited.csv"
 
-    output_filename = "modovintage_cube.csv"
-    df.to_csv(output_filename, index=False, encoding="utf-8-sig")
-    print(f"\nDone! Exported {len(df)} rows to '{output_filename}'.")
+
+def available_lists() -> list[str]:
+    names = set()
+    for path in glob.glob("*.csv"):
+        base = os.path.splitext(os.path.basename(path))[0]
+        names.add(base[: -len("_edited")] if base.endswith("_edited") else base)
+    return sorted(names)
+
+
+def clean_list_name(name: str) -> str:
+    name = re.sub(r"[^A-Za-z0-9_-]+", "_", name.strip()).strip("_")
+    return re.sub(r"_edited$", "", name)
+
+
+def assign_quantities(df: pd.DataFrame, cards: list[dict], requested: dict[str, int]) -> pd.DataFrame:
+    """Adds a Quantity column, matching Scryfall's names back to the requested ones."""
+    wanted = {name.lower(): qty for name, qty in requested.items()}
+    for name, qty in requested.items():
+        wanted.setdefault(name.split(" // ")[0].lower(), qty)
+
+    by_row_name = {}
+    for card in cards:
+        names = [card.get("name", "")] + [f.get("name", "") for f in card.get("card_faces") or []]
+        names.append(card.get("name", "").split(" // ")[0])
+        qty = next((wanted[n.lower()] for n in names if n.lower() in wanted), 1)
+        for n in names:
+            by_row_name.setdefault(n.lower(), qty)
+
+    df["Quantity"] = [by_row_name.get(str(n).lower(), 1) for n in df["Name of the card"]]
+    return df.drop_duplicates(subset="Name of the card", keep="first").reset_index(drop=True)
+
+
+def carry_over_layouts(df: pd.DataFrame, list_name: str) -> tuple[pd.DataFrame, int]:
+    """Reuses the finished layout of any card already marked Done in this or another list."""
+    _, own_edited = list_paths(list_name)
+    sources = [own_edited] + sorted(p for p in glob.glob("*_edited.csv") if p != own_edited)
+
+    done = {}
+    for path in sources:
+        if not os.path.exists(path):
+            continue
+        prev = pd.read_csv(path, dtype=str).fillna("")
+        if "processed_status" not in prev.columns:
+            continue
+        for _, r in prev[prev["processed_status"].str.strip().str.lower() == "done"].iterrows():
+            done.setdefault(str(r["Name of the card"]).strip().lower(), r.to_dict())
+
+    rows = []
+    reused = 0
+    for _, r in df.iterrows():
+        prev = done.get(str(r["Name of the card"]).strip().lower())
+        if prev:
+            merged = dict(prev)
+            merged["Quantity"] = r["Quantity"]
+            rows.append(merged)
+            reused += 1
+        else:
+            fresh = r.to_dict()
+            fresh["processed_status"] = "Pending"
+            rows.append(fresh)
+
+    return pd.DataFrame(rows).fillna(""), reused
+
+
+def import_list(text: str, list_name: str, log=print) -> dict:
+    """Builds <list_name>.csv and <list_name>_edited.csv from a pasted decklist and/or CubeCobra links."""
+    list_name = clean_list_name(list_name)
+    if not list_name:
+        raise ValueError("Give the list a name.")
+
+    requested = parse_card_list(text, log=log)
+    if not requested:
+        raise ValueError("No cards found in that text.")
+    log(f"Parsed {len(requested)} unique cards ({sum(requested.values())} total).")
+
+    cards, not_found = fetch_scryfall_card_data(list(requested), log=log)
+    if not cards:
+        raise ValueError("None of those cards were found on Scryfall.")
+    df = assign_quantities(process_cards(cards), cards, requested)
+
+    raw_csv, edited_csv = list_paths(list_name)
+    df.to_csv(raw_csv, index=False, encoding="utf-8-sig")
+    edited, reused = carry_over_layouts(df, list_name)
+    edited.to_csv(edited_csv, index=False, encoding="utf-8-sig")
+
+    log(f"Saved {len(edited)} cards to '{edited_csv}' ({reused} already laid out from earlier lists).")
+    if not_found:
+        log("Not found on Scryfall: " + ", ".join(not_found))
+    return {"list_name": list_name, "rows": len(edited), "reused": reused, "not_found": not_found}
+
+
+def main():
+    parser = argparse.ArgumentParser(
+        description="Import a card list from a pasted decklist, a decklist file, or CubeCobra links."
+    )
+    parser.add_argument("name", help="Name for the list, e.g. 'mono_red'. Saved as <name>.csv / <name>_edited.csv")
+    parser.add_argument(
+        "sources", nargs="*",
+        help="CubeCobra links and/or decklist text files. Leave out to paste a list, then press Ctrl-D.",
+    )
+    args = parser.parse_args()
+
+    chunks = []
+    for src in args.sources:
+        if os.path.isfile(src):
+            with open(src, encoding="utf-8") as f:
+                chunks.append(f.read())
+        else:
+            chunks.append(src)
+    if not chunks:
+        print("Paste your decklist (or CubeCobra link), then press Ctrl-D on a new line:")
+        chunks.append(sys.stdin.read())
+
+    try:
+        import_list("\n".join(chunks), args.name)
+    except (ValueError, requests.RequestException) as e:
+        sys.exit(f"Error: {e}")
 
 
 if __name__ == "__main__":

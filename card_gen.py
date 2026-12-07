@@ -1,3 +1,6 @@
+from __future__ import annotations
+
+import argparse
 import hashlib
 import json
 import os
@@ -5,9 +8,9 @@ import numpy as np
 import pandas as pd
 from PIL import Image, ImageDraw, ImageEnhance, ImageFilter, ImageFont, ImageOps
 
+from sheet_gen import DEFAULT_LIST, list_paths
+
 # ================= Configuration =================
-CSV_PATH = "modovintage_cube_edited.csv"
-FALLBACK_CSV = "modovintage_cube.csv"
 IMAGES_DIR = "./images"
 CROPPED_DIR = "./images_cropped"
 OUTPUT_DIR = "./playtest_cards"
@@ -15,12 +18,36 @@ OUTPUT_DIR = "./playtest_cards"
 CARD_WIDTH = 750
 CARD_HEIGHT = 1050
 
-# Pure white background for printing on natural/cream cardstock
-CREAM_PAPER = (255, 255, 255)
-INK_BLACK = (0, 0, 0)
+# Card style, shared with the editor and saved in style.json.
+# Pure white paper by default, for printing on natural/cream cardstock.
+STYLE_PATH = "style.json"
+DEFAULT_STYLE = {
+    "paper": "#FFFFFF",      # background colour
+    "ink": "#000000",        # text and art colour
+    "grain": True,           # toner specks and scanner fibres across the card
+    "toner_noise": True,     # rough ink edges and pinholes in text and art
+}
 
-# CREAM_PAPER = (248, 245, 234)
-# INK_BLACK = (11, 24, 34)
+
+def load_style() -> dict:
+    style = dict(DEFAULT_STYLE)
+    if os.path.exists(STYLE_PATH):
+        try:
+            with open(STYLE_PATH, encoding="utf-8") as f:
+                style.update({k: v for k, v in json.load(f).items() if k in DEFAULT_STYLE})
+        except (OSError, ValueError) as e:
+            print(f"Warning: couldn't read '{STYLE_PATH}' ({e}); using the default style.")
+    return style
+
+
+def save_style(style: dict):
+    with open(STYLE_PATH, "w", encoding="utf-8") as f:
+        json.dump({k: style.get(k, v) for k, v in DEFAULT_STYLE.items()}, f, indent=2)
+
+
+def hex_to_rgb(value: str) -> tuple[int, int, int]:
+    value = value.lstrip("#")
+    return tuple(int(value[i : i + 2], 16) for i in (0, 2, 4))
 
 DUMMY_IMG = Image.new("RGB", (1, 1))
 DUMMY_DRAW = ImageDraw.Draw(DUMMY_IMG)
@@ -158,7 +185,12 @@ def find_source_image(card_name: str) -> str | None:
     return None
 
 
-def add_photocopy_grain(card_img: Image.Image, seed_key: str = "card") -> Image.Image:
+def add_photocopy_grain(
+    card_img: Image.Image,
+    seed_key: str = "card",
+    paper: tuple[int, int, int] = (255, 255, 255),
+    ink: tuple[int, int, int] = (0, 0, 0),
+) -> Image.Image:
     """Analog toner specks and scanner fibers without gray paper background noise."""
     seed = int(hashlib.md5(seed_key.encode("utf-8")).hexdigest()[:8], 16)
     rng = np.random.default_rng(seed)
@@ -166,6 +198,11 @@ def add_photocopy_grain(card_img: Image.Image, seed_key: str = "card") -> Image.
 
     result = card_img.copy()
     draw = ImageDraw.Draw(result)
+
+    def toner(gray: int) -> tuple[int, int, int]:
+        """A speck's shade: 0 = full ink, 255 = paper. Plain gray on white paper with black ink."""
+        t = gray / 255.0
+        return tuple(int(round(p * t + i * (1 - t))) for p, i in zip(paper, ink))
 
     sizes = [1, 2, 3, 4]
     size_weights = [0.65, 0.22, 0.09, 0.04]
@@ -177,7 +214,7 @@ def add_photocopy_grain(card_img: Image.Image, seed_key: str = "card") -> Image.
         for dx, dy in shape:
             px, py = x + dx, y + dy
             if 0 <= px < w and 0 <= py < h:
-                draw.point((px, py), fill=(gray, gray, gray))
+                draw.point((px, py), fill=toner(gray))
 
     num_allover = rng.integers(250, 400)
     for _ in range(num_allover):
@@ -196,7 +233,7 @@ def add_photocopy_grain(card_img: Image.Image, seed_key: str = "card") -> Image.
     num_fibers = rng.integers(2, 5)
     for _ in range(num_fibers):
         fx, fy = rng.integers(20, w - 20), rng.integers(20, h - 20)
-        draw.line([fx, fy, fx + int(rng.choice([-1, 0, 1])), fy + rng.integers(5, 12)], fill=int(rng.integers(45, 110)), width=1)
+        draw.line([fx, fy, fx + int(rng.choice([-1, 0, 1])), fy + rng.integers(5, 12)], fill=toner(int(rng.integers(45, 110))), width=1)
 
     return result
 
@@ -238,8 +275,14 @@ def render_full_card(
     x_offset: int = 0,
     y_offset: int = -60,
     invert_art: bool = False,
+    style: dict | None = None,
 ) -> Image.Image:
-    card = Image.new("RGB", (CARD_WIDTH, CARD_HEIGHT), CREAM_PAPER)
+    style = style or load_style()
+    paper = hex_to_rgb(style["paper"])
+    ink = hex_to_rgb(style["ink"])
+    toner_noise = bool(style["toner_noise"])
+
+    card = Image.new("RGB", (CARD_WIDTH, CARD_HEIGHT), paper)
     name = str(row.get("Name of the card", "")).strip()
     cost = str(row.get("Mana Cost", "")).strip()
     typeline = reorder_summon_typeline(str(row.get("Typeline", "")).strip())
@@ -294,17 +337,21 @@ def render_full_card(
             art_rng = np.random.default_rng(art_seed)
 
             arr_art = np.array(blurred_art, dtype=np.float32)
-            noise_art = art_rng.normal(0, 22.0, arr_art.shape)
-            arr_art_noisy = np.clip(arr_art + noise_art, 0, 255)
+            if toner_noise:
+                noise_art = art_rng.normal(0, 22.0, arr_art.shape)
+                arr_art_noisy = np.clip(arr_art + noise_art, 0, 255)
+            else:
+                arr_art_noisy = arr_art
 
             art_is_paper = arr_art_noisy >= 120
-            art_is_black = ~art_is_paper
-            art_pinholes = art_rng.random(arr_art.shape) < 0.007
-            art_is_paper[art_is_black & art_pinholes] = True
+            if toner_noise:
+                art_is_black = ~art_is_paper
+                art_pinholes = art_rng.random(arr_art.shape) < 0.007
+                art_is_paper[art_is_black & art_pinholes] = True
 
             art_mono = (art_is_paper.astype(np.uint8)) * 255
-            art_tile_mono = Image.fromarray(art_mono, mode="L")
-            art_colored = ImageOps.colorize(art_tile_mono, black=INK_BLACK, white=CREAM_PAPER)
+            art_tile_mono = Image.fromarray(art_mono)
+            art_colored = ImageOps.colorize(art_tile_mono, black=ink, white=paper)
 
             center_x = (CARD_WIDTH - art_colored.width) // 2
             center_y = (CARD_HEIGHT - art_colored.height) // 2
@@ -402,17 +449,21 @@ def render_full_card(
         rng = np.random.default_rng(seed)
 
         arr = np.array(blurred, dtype=np.float32)
-        noise = rng.normal(0, 22.0, arr.shape)
-        arr_noisy = np.clip(arr + noise, 0, 255)
+        if toner_noise:
+            noise = rng.normal(0, 22.0, arr.shape)
+            arr_noisy = np.clip(arr + noise, 0, 255)
+        else:
+            arr_noisy = arr
 
         is_paper = arr_noisy >= 120
-        is_black = ~is_paper
-        pinholes = rng.random(arr.shape) < 0.007
-        is_paper[is_black & pinholes] = True
+        if toner_noise:
+            is_black = ~is_paper
+            pinholes = rng.random(arr.shape) < 0.007
+            is_paper[is_black & pinholes] = True
 
         mono = (is_paper.astype(np.uint8)) * 255
-        tile_mono = Image.fromarray(mono, mode="L")
-        colored = ImageOps.colorize(tile_mono, black=INK_BLACK, white=CREAM_PAPER)
+        tile_mono = Image.fromarray(mono)
+        colored = ImageOps.colorize(tile_mono, black=ink, white=paper)
 
         # Random float rotation between -2.0 and 2.0 degrees
         rot_seed = int(hashlib.md5(f"{name}_{box_key}_rot".encode("utf-8")).hexdigest()[:8], 16)
@@ -442,7 +493,9 @@ def render_full_card(
     if has_pt:
         render_photocopied_box(cfg_pt, pt, "pt", align="center")
 
-    return add_photocopy_grain(card, seed_key=name)
+    if not style["grain"]:
+        return card
+    return add_photocopy_grain(card, seed_key=name, paper=paper, ink=ink)
 
 
 def extract_box_config(row: dict, prefix: str, def_size: int, def_l: int, def_t: int, def_r: int, def_b: int) -> dict:
@@ -507,12 +560,20 @@ def compute_smart_layout(row_dict: dict):
 
 
 def main():
-    target_csv = CSV_PATH if os.path.exists(CSV_PATH) else FALLBACK_CSV
+    parser = argparse.ArgumentParser(description="Render every finished card in a list to ./playtest_cards")
+    parser.add_argument("--list", default=DEFAULT_LIST, help=f"Card list to render (default: {DEFAULT_LIST})")
+    args = parser.parse_args()
+
+    fallback_csv, csv_path = list_paths(args.list)
+    target_csv = csv_path if os.path.exists(csv_path) else fallback_csv
     if not os.path.exists(target_csv):
-        print(f"Error: Neither '{CSV_PATH}' nor '{FALLBACK_CSV}' was found.")
+        print(f"Error: Neither '{csv_path}' nor '{fallback_csv}' was found.")
         return
 
+    style = load_style()
     print(f"Loading data from '{target_csv}'...")
+    print(f"Style: paper {style['paper']}, ink {style['ink']}, grain {'on' if style['grain'] else 'off'}, "
+          f"toner noise {'on' if style['toner_noise'] else 'off'}")
     df = pd.read_csv(target_csv, dtype=str).fillna("")
     os.makedirs(OUTPUT_DIR, exist_ok=True)
 
@@ -526,6 +587,10 @@ def main():
 
         safe_name = get_safe_filename(name)
         status = str(row.get("processed_status", "")).strip().lower()
+        if status != "done":
+            print(f"Skipping [{name}]: not laid out in the editor yet.")
+            skipped_count += 1
+            continue
 
         cropped_path = str(row.get("cropped_image_path", "")).strip()
         art_image = None
@@ -576,6 +641,7 @@ def main():
             x_offset=x_offset,
             y_offset=y_offset,
             invert_art=invert_art,
+            style=style,
         )
 
         out_path = os.path.join(OUTPUT_DIR, f"{safe_name}.png")
